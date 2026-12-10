@@ -1,0 +1,13 @@
+{
+ "name": "iscs",
+ "version": "4.0.0",
+ "private": true,
+ "type": "module",
+ "dependencies": {
+  "@netlify/blobs": "^8.1.0"
+ },
+ "scripts": {
+  "seed": "node seed/seed.mjs",
+  "seed:dry": "node seed/seed.mjs --dry"
+ }
+}
