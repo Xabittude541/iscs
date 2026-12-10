@@ -1,5 +1,0 @@
-node_modules
-.netlify
-.env
-credentials*.csv
-seed/roster.txt
