@@ -23,6 +23,13 @@ const FTK = ['nap', 'fiber', 'dj'];
 const WK = ['status', 'completed', 'assignee'];
 const ALLK = ['id', 'ticket', 'team', 'area', 'received', 'completed', 'status', 'priority', 'task', 'assignee', 'fwd', 'notes', ...FTK, ...QCK];
 
+const deptOf = (r, teams) => r.dept || (teams.find(t => t.name === r.team) || {}).branch || '';
+const pkt = () => new Date(Date.now() + 5 * 36e5).toISOString().slice(0, 10);
+// Workflow: Survey (Installation) > Feasibility (Planning) > Pulling (Hanging/pulling) [> Civil > back] > ONT (Installation) > QC > Completed
+const STAGE_DEPT = { Survey: 'Installation', Reverted: 'Installation', ONT: 'Installation', Closed: 'Installation', Feasibility: 'Planning', Pulling: 'Hanging/pulling', Civil: 'Civil', QC: 'QC', Completed: 'QC' };
+const NEXT = { Survey: { send: 'Feasibility' }, Reverted: { resurvey: 'Survey', close: 'Closed' }, Feasibility: { feasible: 'Pulling', infeasible: 'Reverted' }, Pulling: { done: 'ONT', civil: 'Civil' }, Civil: { done: 'Pulling' }, ONT: { done: 'QC' }, QC: { pass: 'Completed', fail: 'ONT' } };
+const NUM = x => x !== '' && x != null && Number.isFinite(+x) && +x >= 0;
+
 const sess = req => {
   const m = (req.headers.get('cookie') || '').match(/(?:^|;\s*)iscs=([^;]+)/);
   if (!m) return null;
@@ -63,32 +70,34 @@ function setLogin(us, u, p, link) {
   for (const k of Object.keys(us)) if (k !== u && key(us[k]) === key(link)) delete us[k];
   if (p) {
     if (p.length < 8) return 'Password must be 8+ characters';
-    const salt = randomBytes(16).toString('hex'); us[u] = { salt, hash: hash(p, salt), ...link };
+    const salt = randomBytes(16).toString('hex'); us[u] = { salt, hash: hash(p, salt), ...(ex?.info ? { info: ex.info } : {}), ...link };
   } else if (ex) us[u] = { ...ex, ...link };
   else return 'Password required for a new login';
   return null;
 }
 
-async function upsert(st, me, perm, teams, b) {
+async function upsert(st, me, perm, teams, branches, b) {
   const id = ss(b?.id, 60);
   if (!id || /[\/\s]/.test(id)) return [400, 'Bad id'];
-  const mine = new Set(teams.filter(t => t.branch === me.branch).map(t => t.name));
   const old = await st.get('i:' + id, { type: 'json' });
   let keys = null;
   if (me.role === 'sadmin') {
-    if (old && !mine.has(old.team)) return [403, 'Not in your branch'];
+    if (old && deptOf(old, teams) !== me.branch) return [403, 'Not in your department'];
   } else if (me.role === 'lead') {
-    if (old && old.team !== me.team) return [403, 'Other team'];
+    if (old && (old.team !== me.team || deptOf(old, teams) !== me.branch)) return [403, 'Other team'];
     if (!old && !P(perm, 'lEdit')) return [403, 'Not allowed to add'];
     keys = [...(P(perm, 'lEdit') ? ['ticket', 'area', 'received', 'priority', 'task', 'notes', 'fwd'] : []), ...WK, ...(P(perm, 'lQC') ? QCK : []), ...(P(perm, 'lFT') ? FTK : [])];
     if (!old) keys.push('team');
   } else {
-    if (!old || old.assignee !== me.name || old.team !== me.team) return [403, 'Not your task'];
+    if (!old || old.assignee !== me.name || old.team !== me.team || deptOf(old, teams) !== me.branch) return [403, 'Not your task'];
     keys = ['status', 'completed', ...(P(perm, 'mQC') ? QCK : [])];
   }
+  if (!old && !/^installation$/i.test(branches.find(x => x.id === me.branch)?.name || '')) return [403, 'Only the Installation department adds new installations'];
   const nb = { ...(old || {}) };
   for (const k of ALLK) if (k in b && (!keys || keys.includes(k) || k === 'id')) nb[k] = ss(b[k]);
   nb.id = id;
+  if (!old) { nb.dept = me.branch; nb.stage = 'Survey'; nb.fwdAt = Date.now(); }
+  else if (old.team !== nb.team) nb.fwdAt = Date.now();
   if (me.role === 'lead' && !old) nb.team = me.team;
   if (!nb.ticket || !nb.team || !nb.received) return [400, 'ticket, team, received required'];
   const t = teams.find(t => t.name === nb.team);
@@ -129,16 +138,16 @@ export default async req => {
     if (route === 'state' && m === 'GET') {
       const us = await get(st, 'users', {});
       let inst = await allInst(st), tm = teams, bs = branches;
-      let users = Object.entries(us).map(([u, x]) => ({ u, team: x.team, member: x.member, branch: x.branch }));
+      let users = Object.entries(us).map(([u, x]) => ({ u, team: x.team, member: x.member, branch: x.branch, info: x.info }));
       if (me.role === 'sadmin') {
         tm = teams.filter(t => t.branch === me.branch); const names = new Set(tm.map(t => t.name)), ids = new Set(tm.map(t => t.id));
-        inst = inst.filter(r => names.has(r.team)); users = users.filter(x => ids.has(x.team)); bs = [{ id: br.id, name: br.name, user: br.user }];
+        inst = inst.filter(r => deptOf(r, teams) === me.branch); users = users.filter(x => ids.has(x.team)); bs = [{ id: br.id, name: br.name, user: br.user }];
       } else if (me.role !== 'admin') {
         tm = teams.filter(t => t.id === me.teamId); bs = [];
-        inst = inst.filter(r => r.team === me.team && (me.role === 'lead' || P(perm, 'mBoard') || r.assignee === me.name));
+        inst = inst.filter(r => deptOf(r, teams) === me.branch && r.team === me.team && (me.role === 'lead' || P(perm, 'mBoard') || r.assignee === me.name));
         users = me.role === 'lead' ? users.filter(x => x.team === me.teamId) : [];
       }
-      return out({ me: { u: me.u, role: me.role, team: me.team || '', name: me.name || '', label: me.label }, branches: bs.map(b => ({ id: b.id, name: b.name, user: b.user })), teams: tm, cfg: { ...gcfg, perm }, installs: inst, users });
+      return out({ me: { u: me.u, role: me.role, team: me.team || '', name: me.name || '', label: me.label, dept: branches.find(b => b.id === me.branch)?.name || '' }, branches: bs.map(b => ({ id: b.id, name: b.name, user: b.user })), teams: tm, cfg: { ...gcfg, perm }, installs: inst, users });
     }
     if (route === 'password' && m === 'POST') {
       if (me.role === 'admin') return err('Change the admin password in Netlify environment variables', 400);
@@ -152,13 +161,40 @@ export default async req => {
     // ---- installations ----
     if (route === 'install' && m === 'PUT') {
       if (me.role === 'admin') return err('Main admin is view-only', 403);
-      const [s, d] = await upsert(st, me, perm, teams, body); return s === 200 ? out(d) : err(d, s);
+      const [s, d] = await upsert(st, me, perm, teams, branches, body); return s === 200 ? out(d) : err(d, s);
     }
     if (route === 'install' && m === 'DELETE') {
       if (me.role !== 'sadmin') return err('Branch admin only', 403);
       const id = ss(url.searchParams.get('id'), 60), r = await st.get('i:' + id, { type: 'json' });
-      if (r && !teams.some(t => t.name === r.team && t.branch === me.branch)) return err('Not in your branch', 403);
+      if (r && deptOf(r, teams) !== me.branch) return err('Not in your department', 403);
       await st.delete('i:' + id); return out({ ok: 1 });
+    }
+
+
+    if (route === 'advance' && m === 'POST') {
+      if (me.role === 'admin') return err('Main admin is view-only', 403);
+      const id = ss(body.id, 60), rec = await st.get('i:' + id, { type: 'json' });
+      if (!rec) return err('Not found', 404);
+      const stage = rec.stage || 'Survey', act = ss(body.action, 20), d = body.data || {}, S = k => ss(d[k], 300).trim();
+      if (deptOf(rec, teams) !== me.branch) return err('Not in your department', 403);
+      if (me.role === 'lead' && rec.team !== me.team) return err('Other team', 403);
+      if (me.role === 'member' && (rec.team !== me.team || rec.assignee !== me.name)) return err('Not your task', 403);
+      if (stage === 'Reverted' && me.role !== 'sadmin') return err('Only the manager decides on a reverted installation', 403);
+      const ns = NEXT[stage]?.[act]; if (!ns) return err('Action not allowed at this stage');
+      if (stage === 'Survey' && (!NUM(d.sOut) || !NUM(d.sIn))) return err('Enter outside and inside fiber length (meters)');
+      if (act === 'feasible' && !S('fSrc')) return err('Enter where the customer can be fed from');
+      if (act === 'infeasible' && !S('fNote')) return err('Enter the reason it is not feasible');
+      if (act === 'civil' && !S('cNote')) return err('Describe the civil work needed');
+      if (stage === 'QC' && act === 'pass' && !(S('rx') !== '' && Number.isFinite(+d.rx))) return err('Enter the Rx power (dBm)');
+      if (stage === 'QC' && act === 'fail' && !S('qcNote')) return err('Enter the reason for failing');
+      const dn = STAGE_DEPT[ns], target = branches.find(b => b.name.toLowerCase() === dn.toLowerCase());
+      if (!target) return err(`Department "${dn}" is not set up yet`, 409);
+      const now = Date.now(), mineName = branches.find(b => b.id === me.branch)?.name || '';
+      const nb = { ...rec, stage: ns, dept: target.id, team: '', assignee: '', status: ns === 'Completed' ? 'Completed' : ns === 'Closed' ? 'On Hold' : 'Forwarded', fwdAt: now, from: target.id !== me.branch ? mineName : (rec.from || ''), completed: ns === 'Completed' ? pkt() : '' };
+      for (const k of ['sOut', 'sIn', 'fSrc', 'fNote', 'cNote']) if (k in d) nb[k] = S(k);
+      if (stage === 'QC') { nb.qcNote = S('qcNote'); if (act === 'pass') { nb.rx = S('rx'); nb.qcStatus = 'Pass'; nb.qcBy = me.name || me.label; nb.qcDate = pkt(); } else nb.qcStatus = 'Fail'; }
+      nb.hist = [...(rec.hist || []).slice(-40), { t: now, by: me.name || me.label, from: stage, to: ns, act, note: S('note') }];
+      await st.setJSON('i:' + id, nb); return out({ ok: 1 });
     }
 
     // ---- main admin: branches (secondary admins) + global settings ----
